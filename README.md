@@ -32,8 +32,9 @@ Versions are whole numbers (`15`); a library that has its own release line keeps
 
 | | |
 |---|---|
-| **Compiler** | Java 21 (`maven.compiler.release`), `-parameters`, and the [record-builder](https://github.com/Randgalt/record-builder) annotation processor |
-| **Dependency versions** | Managed for Jackson 3 and JUnit 6 (both by BOM), SLF4J, JSpecify, OkHttp, AssertJ, Mockito, WireMock, ArchUnit, ByteBuddy, LogCaptor, json-schema-validator and record-builder. List only the artifact, never the version |
+| **Compiler** | Java 21 (`maven.compiler.release`), `-parameters`, and [NullAway](https://github.com/uber/NullAway) on main code |
+| **Generated sources** | `src/generated/java`, when a module has it, compiles into the jar with `src/main/java`. A code generator writes it (such as the record builders of the generated API modules); Checkstyle, PMD, Spotless and NullAway leave it alone, and JaCoCo skips the types it marks with common-core's `@Generated` |
+| **Dependency versions** | Managed for Jackson 3 and JUnit 6 (both by BOM), SLF4J, JSpecify, OkHttp, AssertJ, Mockito, WireMock, ArchUnit, ByteBuddy, LogCaptor and json-schema-validator. List only the artifact, never the version |
 | **Default dependencies** | `jspecify` (compile) and JUnit Jupiter, AssertJ, Mockito and Mockito's JUnit extension (test) in every module |
 | **Plugin versions** | Pinned for every plugin the build uses, and kept up to date by Dependabot |
 | **Checks** | Spotless, tidy, the enforcer, Checkstyle, PMD and JaCoCo, described below |
@@ -45,6 +46,11 @@ Every check fails the build, so a module that passes `mvn verify` is formatted a
 
 - **Spotless** (`validate`): Palantir Java Format, formatted Javadoc and annotations, no trailing whitespace, a final newline.
   Run `mvn spotless:apply` to fix a violation.
+- **NullAway** (`compile`) checks the main code of every `@NullMarked` package in JSpecify mode, generics included. It runs
+  as the only check of the [Error Prone](https://errorprone.info) compiler plugin, in a forked javac, so it needs a JDK of
+  21.0.8 or newer. Test code and generated sources are not checked; callers see a type marked with common-core's `@Generated` as unannotated.
+  Run with `-Dnullaway.severity=WARN` to list every finding without failing the build. In IntelliJ, either add the
+  compiler's `-J--add-exports` flags to the shared build process VM options or let Maven run NullAway.
 - **tidy** checks that `pom.xml` is formatted. **Enforcer** (`verify`) requires Java `[21,22)` and Maven `3.9.0` or newer,
   forbids `<repositories>` in a project POM (use `settings.xml` or a mirror) and duplicate dependency versions.
 - **Checkstyle** with the configuration of [`common-build-config`](common-build-config), on modules with Java sources.
@@ -111,6 +117,46 @@ jobs:
 
 `common-parent` itself keeps its own `release.yml`: it also sets the `common-build-config.version` property and releases
 every module.
+
+## Mirroring releases to Maven Central
+
+`central-mirror.yml` ("Mirror releases to Maven Central") is started by hand. It takes the newest `v<version>` tag of every
+repository listed in [`.github/central-mirror.json`](.github/central-mirror.json) and checks whether Maven Central has that
+version of each artifact the repository publishes. When anything is missing it builds every listed repository at its tag, in
+list order, signs the artifacts, and uploads the ones Central lacks as a single Central Portal deployment. It never tags,
+versions or touches GitHub Packages.
+
+- **List:** `repos` is ordered like the dependency graph (a repository after the ones it depends on); `artifacts` names every
+  artifactId a repository publishes. To add a repository, append an entry; a repository without a tag is skipped.
+- **Dependencies:** a tag may use a version of the group only if Central has it or an earlier repository of the list builds
+  it. The plan job reads the tag POMs and fails before any build otherwise. The build resolves from Maven Central only
+  (`.github/central-mirror-settings.xml`), so nothing else can satisfy a dependency.
+- **Bundle:** each repository is built with `mvn deploy -Pcentral -Prelease -DskipUpload=true`, which makes the Central
+  plugin write its bundle without uploading it. The helper `.github/scripts/central_mirror.py` merges the bundles, keeps
+  the missing components, and checks signatures, checksums, sources and javadoc jars, and release versions.
+  If the plugin cannot build bundles without uploading, split the `central` profile into a signing part (sources, javadoc,
+  gpg) and the publishing part, deploy the signing part to a file repository and zip that instead.
+- **Pending deployments:** after an upload the run keeps a `central-deployment` record artifact (90 days). A later run that
+  would upload the same missing set skips while that deployment is not `FAILED`; publish or drop it in the Portal, or use
+  `ignore_pending`. Dry runs ignore the record and never write one.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `dry_run` | `true` | Plan, build, sign and assemble the bundle (kept as the `central-bundle` artifact), but upload nothing |
+| `publishing_type` | `variable` | `USER_MANAGED` waits for Publish in the Portal; `AUTOMATIC` publishes after validation; `variable` uses the repository variable below |
+| `ignore_pending` | `false` | Upload even if an earlier run already uploaded the same missing set |
+
+**Variable:** `CENTRAL_PUBLISHING_TYPE` (`USER_MANAGED` when unset, or `AUTOMATIC`).
+**Secrets**, in the `release` environment, which the publish job uses (so it waits for the environment's approval and runs
+only from the branches and tags the environment allows): `CENTRAL_USERNAME`, `CENTRAL_PASSWORD`, `GPG_PRIVATE_KEY`,
+`GPG_PASSPHRASE`. `REPOS_READ_TOKEN` (a read-only token for the listed repositories) is needed only once a private
+repository joins the list.
+
+**First dry run:** run the workflow with the defaults (`dry_run` on) from a branch the `release` environment allows. Check
+that the plan lists the expected missing components, that every repository builds in order, and that the log of the
+`probe` step shows the Portal's answer for the `published` endpoint. Then download the `central-bundle` artifact and
+inspect it: one directory per missing component, `.asc`, `.md5` and `.sha1` for every file, and no `-SNAPSHOT`. Run again
+with `dry_run` off to upload, and click Publish on the deployment in the Portal.
 
 ## Modules
 

@@ -1,0 +1,238 @@
+name: Mirror releases to Maven Central
+
+# Run by hand. For every repository in .github/central-mirror.json it takes the newest v<version> tag and checks
+# whether Maven Central has that version of each artifact the repository publishes. If any is missing, it builds every
+# listed repository at its newest tag in list order, signs it, and uploads the artifacts Central lacks as one Central
+# Portal deployment. A USER_MANAGED deployment waits for Publish in the Portal. A dry run does everything except the
+# upload and attaches the bundle to the run.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and assemble the bundle, but do not upload it
+        type: boolean
+        default: true
+      publishing_type:
+        description: "variable uses the repository variable CENTRAL_PUBLISHING_TYPE (USER_MANAGED when unset)"
+        type: choice
+        options: [variable, USER_MANAGED, AUTOMATIC]
+        default: variable
+      ignore_pending:
+        description: Upload even if an earlier run already uploaded the same missing set (for example after a drop)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: central-mirror
+  cancel-in-progress: false
+
+env:
+  DRY_RUN: ${{ inputs.dry_run }}
+  PUBLISHING_TYPE: ${{ inputs.publishing_type == 'variable' && (vars.CENTRAL_PUBLISHING_TYPE || 'USER_MANAGED') || inputs.publishing_type }}
+  IGNORE_PENDING: ${{ inputs.ignore_pending }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # read the deployment record of earlier runs
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Read the deployment record of the last uploading run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/last"
+          # Newest record of any run, successful or not, within the artifact retention.
+          url=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=central-deployment&per_page=1" \
+                  --jq '.artifacts[0] | select(.expired == false) | .archive_download_url')
+          if [ -n "$url" ]; then
+            gh api "$url" > "$RUNNER_TEMP/last.zip"
+            unzip -q "$RUNNER_TEMP/last.zip" -d "$RUNNER_TEMP/last"
+            echo "Last deployment record:"
+            cat "$RUNNER_TEMP/last/deployment.json"
+          fi
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.REPOS_READ_TOKEN || github.token }}
+        run: |
+          # A dry run never skips on a pending deployment: it exists to build and inspect the bundle.
+          ignore="$IGNORE_PENDING"
+          [ "$DRY_RUN" = "true" ] && ignore=true
+          python3 .github/scripts/central_mirror.py plan \
+            --config .github/central-mirror.json \
+            --last "$RUNNER_TEMP/last/deployment.json" \
+            --ignore-pending "$ignore" \
+            --out "$RUNNER_TEMP/plan.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan.json
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    environment: release # holds the Central and signing secrets
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      SETTINGS: ${{ github.workspace }}/.github/central-mirror-settings.xml
+      GPG_KEYNAME: E1A4492D376821D0680C6C758D93BEA6026504E0
+    steps:
+      # The runner context is not available in job-level env, so the local repository path is set here.
+      - run: echo "M2=$RUNNER_TEMP/m2" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - name: Restore the third-party Maven cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/m2
+          key: central-mirror-m2-${{ hashFiles('.github/central-mirror.json') }}-${{ github.run_id }}
+          restore-keys: central-mirror-m2-
+      - name: Drop our own artifacts from the local repository
+        # Only what this run builds or Central serves may satisfy the mirrored groupId.
+        run: rm -rf "$M2/io/github/piotr-janczukowicz"
+      - name: Check out every repository at its tag
+        env:
+          GH_TOKEN: ${{ secrets.REPOS_READ_TOKEN || github.token }}
+        run: |
+          python3 .github/scripts/central_mirror.py checkouts --plan "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/checkouts.txt"
+          header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$header"
+          mkdir -p "$RUNNER_TEMP/src"
+          while read -r repo tag dir; do
+            git -c advice.detachedHead=false -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $header" \
+              clone --quiet --depth 1 --branch "$tag" "https://github.com/${repo}.git" "$RUNNER_TEMP/src/$dir"
+          done < "$RUNNER_TEMP/checkouts.txt"
+      - name: Build, sign and stage every repository in order
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          python3 .github/scripts/central_mirror.py builds --plan "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/builds.txt"
+          while read -r dir version sync <&3; do
+            echo "::group::$dir $version"
+            cd "$RUNNER_TEMP/src/$dir"
+            mvn -B -ntp -s "$SETTINGS" -Dmaven.repo.local="$M2" versions:set -DnewVersion="$version" \
+              -DprocessAllModules -DgenerateBackupPoms=false
+            if [ "$sync" = "true" ]; then
+              mvn -B -ntp -s "$SETTINGS" -Dmaven.repo.local="$M2" versions:set-property \
+                -Dproperty=common-build-config.version -DnewVersion="$version" -DgenerateBackupPoms=false
+            fi
+            if ! mvn -B -ntp -s "$SETTINGS" -Dmaven.repo.local="$M2" deploy -Pcentral -Prelease -DskipUpload=true \
+                   -Dgpg.keyname="$GPG_KEYNAME" -Dproject.build.outputTimestamp="$(git log -1 --format=%cI)"; then
+              echo "::error::Build of $dir $version failed (a dependency that is neither on Central nor built earlier in this run fails here too)"
+              exit 1
+            fi
+            cd "$GITHUB_WORKSPACE"
+            echo "::endgroup::"
+          done 3< "$RUNNER_TEMP/builds.txt"
+      - name: Assemble and validate the bundle
+        run: |
+          python3 .github/scripts/central_mirror.py assemble --plan "$RUNNER_TEMP/plan.json" \
+            --src "$RUNNER_TEMP/src" --out "$RUNNER_TEMP/central-bundle.zip"
+      - name: Keep the bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: central-bundle
+          path: ${{ runner.temp }}/central-bundle.zip
+          retention-days: 14
+      - name: Probe the Portal published endpoint (dry run, read-only)
+        if: env.DRY_RUN == 'true'
+        continue-on-error: true
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: |
+          python3 .github/scripts/central_mirror.py probe --plan "$RUNNER_TEMP/plan.json" --component common-core:7
+      - name: Upload to the Central Portal
+        if: env.DRY_RUN != 'true'
+        id: upload
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: |
+          token=$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)
+          echo "::add-mask::$token"
+          # The helper prints the URL-encoded query: name=<deployment name>&publishingType=<type>
+          query=$(python3 .github/scripts/central_mirror.py name --plan "$RUNNER_TEMP/plan.json" --type "$PUBLISHING_TYPE")
+          id=$(curl -sS --fail-with-body \
+                 -H "Authorization: Bearer $token" \
+                 -F "bundle=@$RUNNER_TEMP/central-bundle.zip;type=application/octet-stream" \
+                 "https://central.sonatype.com/api/v1/publisher/upload?$query")
+          echo "Deployment $id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Wait for validation
+        id: wait
+        if: steps.upload.outputs.id != ''
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          ID: ${{ steps.upload.outputs.id }}
+        run: |
+          token=$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)
+          echo "::add-mask::$token"
+          want=VALIDATED
+          [ "$PUBLISHING_TYPE" = AUTOMATIC ] && want=PUBLISHED
+          state=UNKNOWN
+          for _ in $(seq 1 120); do
+            body=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $token" \
+                     "https://central.sonatype.com/api/v1/publisher/status?id=$ID") || break
+            state=$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["deploymentState"])')
+            echo "State: $state"
+            case "$state" in
+              FAILED) printf '%s\n' "$body" | python3 -m json.tool; break ;;
+              "$want"|PUBLISHED) break ;;
+            esac
+            sleep 30
+          done
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          case "$state" in
+            FAILED) echo "::error::Deployment $ID failed validation"; exit 1 ;;
+            VALIDATED) echo "::notice::Deployment $ID is VALIDATED: open https://central.sonatype.com/publishing/deployments and click Publish" ;;
+            PUBLISHED|PUBLISHING) ;;
+            *) echo "::error::Deployment $ID is $state after the wait"; exit 1 ;;
+          esac
+      - name: Write the deployment record
+        if: always() && steps.upload.outputs.id != ''
+        env:
+          ID: ${{ steps.upload.outputs.id }}
+          STATE: ${{ steps.wait.outputs.state || 'UNKNOWN' }}
+        run: |
+          python3 .github/scripts/central_mirror.py record --plan "$RUNNER_TEMP/plan.json" \
+            --id "$ID" --type "$PUBLISHING_TYPE" --state "$STATE" --out "$RUNNER_TEMP/record/deployment.json"
+      - name: Keep the deployment record for later runs
+        if: always() && steps.upload.outputs.id != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: central-deployment
+          path: ${{ runner.temp }}/record/deployment.json
+          retention-days: 90

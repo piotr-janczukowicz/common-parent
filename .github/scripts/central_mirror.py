@@ -1,0 +1,376 @@
+"""Plans, checks and assembles one Maven Central deployment for the repositories in central-mirror.json.
+
+Subcommands:
+  plan       newest tag per repository, Central presence per artifact, dependency pre-check; writes plan.json and
+             sets the step output needed=true|false
+  checkouts  prints "<owner/repo> <tag> <dir>" per repository to build
+  builds     prints "<dir> <version> <syncBuildConfig>" per repository to build, in order
+  assemble   merges the per-repository bundles, keeps only the artifacts Central lacks, validates, writes one zip
+  name       prints the upload query string (deployment name and publishing type)
+  record     writes the deployment record that later plan runs read
+  probe      read-only calls to the Portal "published" endpoint; prints the status and body of each answer
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+TAG = re.compile(r"^v(\d+(?:\.\d+)*)$")
+POM_NS = "http://maven.apache.org/POM/4.0.0"
+NS = {"m": POM_NS}
+REPO1 = "https://repo1.maven.org/maven2"
+PORTAL = "https://central.sonatype.com/api/v1/publisher"
+PUBLISHING_TYPES = ("USER_MANAGED", "AUTOMATIC")
+CHECKSUMS = (".md5", ".sha1", ".sha256", ".sha512")
+
+
+def fail(msg):
+    print(f"::error::{msg}")
+    sys.exit(1)
+
+
+def http(url, method="GET", token=None, accept=None):
+    """Returns (status, body); retries transport errors and 5xx answers twice."""
+    req = urllib.request.Request(url, method=method)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    if accept:
+        req.add_header("Accept", accept)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == 2:
+                return e.code, e.read()
+        except urllib.error.URLError as e:
+            if attempt == 2:
+                fail(f"{method} {url}: {e.reason}")
+        time.sleep(2 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def gh(path, accept="application/vnd.github+json"):
+    """GET from the GitHub API; every status other than 200 is an error, never an empty result."""
+    status, body = http(f"https://api.github.com/{path}", token=os.environ.get("GH_TOKEN"), accept=accept)
+    if status != 200:
+        fail(f"GitHub API {path}: HTTP {status}")
+    return body
+
+
+def newest_tag(repo):
+    """Returns (tag, version) of the highest v<version> tag by numeric order, or (None, None) without one."""
+    tags, page = [], 1
+    while True:
+        refs = json.loads(gh(f"repos/{repo}/git/matching-refs/tags/v?per_page=100&page={page}"))
+        tags += [r["ref"].removeprefix("refs/tags/") for r in refs]
+        if len(refs) < 100:
+            break
+        page += 1
+    versions = [(tuple(int(p) for p in m.group(1).split(".")), t, m.group(1)) for t in tags if (m := TAG.match(t))]
+    return max(versions)[1:] if versions else (None, None)
+
+
+def on_central(group, artifact, version):
+    """True if repo1 serves the POM; False on 404; any other status stops the run."""
+    url = f"{REPO1}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom"
+    status, _ = http(url, method="HEAD")
+    if status == 200:
+        return True
+    if status == 404:
+        return False
+    fail(f"Maven Central answered HTTP {status} for {url}")
+
+
+def pom_at(repo, tag, path="pom.xml"):
+    raw = gh(f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={tag}", accept="application/vnd.github.raw")
+    return ET.fromstring(raw)
+
+
+def text(el, name):
+    child = el.find(f"m:{name}", NS)
+    return child.text.strip() if child is not None and child.text else None
+
+
+def own_dependencies(pom, group, load_module, base="", inherited=None):
+    """Yields (artifactId, version, where) for the parent and every dependency of the group, modules included.
+
+    load_module(path) returns the POM at a path relative to the repository root. Versions are resolved against the
+    POM's own properties; an unresolvable one stays as written, with its ${...} placeholder."""
+    props = dict(inherited or {})
+    props["project.groupId"] = group
+    for p in pom.findall("m:properties/*", NS):
+        props[p.tag.split("}")[1]] = (p.text or "").strip()
+    props["project.version"] = text(pom, "version") or ""
+    where = f"{base}pom.xml"
+
+    def resolve(v):
+        return re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), v or "")
+
+    parent = pom.find("m:parent", NS)
+    if parent is not None and resolve(text(parent, "groupId")) == group:
+        yield text(parent, "artifactId"), text(parent, "version"), f"{where} <parent>"
+    for dep in pom.iter(f"{{{POM_NS}}}dependency"):
+        if resolve(text(dep, "groupId")) == group and text(dep, "version"):
+            yield text(dep, "artifactId"), resolve(text(dep, "version")), f"{where} dependency"
+    for mod in pom.findall("m:modules/m:module", NS):
+        sub = f"{base}{mod.text.strip()}/"
+        yield from own_dependencies(load_module(f"{sub}pom.xml"), group, load_module, sub, props)
+
+
+def plan_repos(cfg):
+    """Returns (entries, errors): one entry per repository that has a tag, in list order."""
+    group, entries, errors, built = cfg["groupId"], [], [], {}
+    repos = cfg["repos"]
+    for index, entry in enumerate(repos):
+        repo = entry["repo"]
+        tag, version = newest_tag(repo)
+        if tag is None:
+            print(f"::notice::{repo} has no v<version> tag yet; skipped")
+            continue
+        missing = [art for art in entry["artifacts"] if not on_central(group, art, version)]
+        root = pom_at(repo, tag)
+        pom_version = text(root, "version")
+        if pom_version not in (version, f"{version}-SNAPSHOT"):
+            errors.append(f"{repo} {tag}: pom version {pom_version} does not match the tag")
+        for art, ver, where in own_dependencies(root, group, lambda p, r=repo, t=tag: pom_at(r, t, p)):
+            if art in entry["artifacts"] or built.get(art) == ver:
+                continue
+            if "${" in (ver or ""):
+                errors.append(f"{repo} {tag}: cannot resolve the version of {art} ({where}: {ver})")
+            elif not on_central(group, art, ver):
+                later = any(art in e["artifacts"] for e in repos[index + 1 :])
+                errors.append(
+                    f"{repo} {tag} needs {group}:{art}:{ver} ({where}), which is neither on Maven Central "
+                    "nor built earlier in this run" + (" (it is listed later: fix the order)" if later else "")
+                )
+        for art in entry["artifacts"]:
+            built[art] = version
+        entries.append(
+            {
+                "repo": repo,
+                "tag": tag,
+                "version": version,
+                "artifacts": entry["artifacts"],
+                "missing": missing,
+                "syncBuildConfig": entry.get("syncBuildConfig", False),
+                "dir": repo.split("/")[1],
+            }
+        )
+    return entries, errors
+
+
+def is_pending(last, fingerprint):
+    """True when the last uploaded deployment holds exactly the missing set and did not fail."""
+    return last.get("fingerprint") == fingerprint and last.get("state") != "FAILED"
+
+
+def cmd_plan(a):
+    cfg = json.loads(Path(a.config).read_text())
+    group = cfg["groupId"]
+    entries, errors = plan_repos(cfg)
+    missing = sorted(f"{group}:{art}:{r['version']}" for r in entries for art in r["missing"])
+    fingerprint = hashlib.sha256("\n".join(missing).encode()).hexdigest()
+    summary = ["| Repository | Tag | Missing on Central |", "|---|---|---|"]
+    for r in entries:
+        summary.append(f"| {r['repo']} | {r['tag']} | {', '.join(r['missing']) or 'none'} |")
+    for line in missing:
+        print(f"Missing on Central: {line}")
+    if not missing and not errors:
+        print("Nothing is missing on Maven Central.")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write("\n".join(summary) + "\n")
+    if errors:
+        for e in errors:
+            print(f"::error::{e}")
+        sys.exit(1)
+    needed = bool(missing)
+    if needed and a.ignore_pending != "true" and a.last and Path(a.last).is_file():
+        last = json.loads(Path(a.last).read_text())
+        if is_pending(last, fingerprint):
+            print(
+                f"::notice::Deployment {last.get('id')} ({last.get('created')}, {last.get('state')}) already holds "
+                "exactly these components; publish or drop it in the Portal, or run by hand with ignore_pending"
+            )
+            needed = False
+    Path(a.out).write_text(
+        json.dumps({"groupId": group, "repos": entries, "missing": missing, "fingerprint": fingerprint}, indent=2)
+    )
+    line = f"needed={'true' if needed else 'false'}"
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    else:
+        print(line)
+
+
+def cmd_checkouts(a):
+    for r in json.loads(Path(a.plan).read_text())["repos"]:
+        print(r["repo"], r["tag"], r["dir"])
+
+
+def cmd_builds(a):
+    for r in json.loads(Path(a.plan).read_text())["repos"]:
+        print(r["dir"], r["version"], "true" if r["syncBuildConfig"] else "false")
+
+
+def gav_of(name, depth):
+    """(artifactId, version) of a bundle entry below a group path of `depth` segments, or None."""
+    parts = name.split("/")
+    return (parts[depth], parts[depth + 1]) if len(parts) > depth + 2 else None
+
+
+def safe_name(name):
+    parts = name.split("/")
+    return not name.startswith("/") and ".." not in parts and "\\" not in name
+
+
+def cmd_assemble(a):
+    plan = json.loads(Path(a.plan).read_text())
+    group_path = plan["groupId"].replace(".", "/")
+    depth = len(group_path.split("/"))
+    want = {(art, r["version"]) for r in plan["repos"] for art in r["missing"]}
+    stage = Path(tempfile.mkdtemp())
+    for r in plan["repos"]:
+        zips = list((Path(a.src) / r["dir"]).glob("**/target/central-publishing/*.zip"))
+        if len(zips) != 1:
+            fail(f"{r['repo']}: expected one central bundle, found {len(zips)}")
+        with zipfile.ZipFile(zips[0]) as z:
+            files = [n for n in z.namelist() if not n.endswith("/")]
+            if any(not safe_name(n) or not n.startswith(group_path + "/") for n in files):
+                fail(f"{r['repo']}: the bundle holds files outside {group_path}")
+            staged = {n.split("/")[depth] for n in files}
+            if set(r["artifacts"]) != staged:
+                fail(f"{r['repo']}: bundle holds {sorted(staged)}, central-mirror.json lists {sorted(r['artifacts'])}")
+            for n in files:
+                if gav_of(n, depth) in want:
+                    z.extract(n, stage)
+    validate(stage, group_path, want)
+    with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(stage.rglob("*")):
+            if f.is_file():
+                z.write(f, f.relative_to(stage).as_posix())
+    print(f"Bundle {a.out}: {len(want)} components")
+
+
+def validate(stage, group_path, want):
+    """Fails unless every wanted component is present, release-versioned, signed and checksummed, with sources and
+    javadoc next to a main jar, and nothing else is staged."""
+    for art, ver in sorted(want):
+        d = stage / group_path / art / ver
+        if not d.is_dir():
+            fail(f"{art}:{ver} is missing from the staged artifacts")
+        if ver.endswith("-SNAPSHOT"):
+            fail(f"{art}:{ver} is a SNAPSHOT")
+        files = {f.name for f in d.iterdir()}
+        if f"{art}-{ver}.pom" not in files:
+            fail(f"{art}:{ver} has no POM")
+        for f in sorted(files):
+            if f.endswith((".asc",) + CHECKSUMS):
+                continue
+            for ext in (".asc", ".md5", ".sha1"):
+                if f + ext not in files:
+                    fail(f"{art}:{ver}: {f} has no {ext}")
+        if f"{art}-{ver}.jar" in files:
+            for c in ("sources", "javadoc"):
+                if f"{art}-{ver}-{c}.jar" not in files:
+                    fail(f"{art}:{ver} has no {c} jar")
+        pom_file = d / f"{art}-{ver}.pom"
+        if "-SNAPSHOT" in pom_file.read_text(encoding="utf-8"):
+            fail(f"{art}:{ver}: the POM mentions a SNAPSHOT")
+        pom_version = text(ET.parse(pom_file).getroot(), "version")
+        if pom_version not in (ver, None):
+            fail(f"{art}:{ver}: the POM says version {pom_version}")
+    extra = {(p.parent.parent.name, p.parent.name) for p in stage.rglob("*.pom")} - want
+    if extra:
+        fail(f"unexpected components staged: {sorted(extra)}")
+
+
+def deployment_name(plan):
+    return ("mirror " + ", ".join(f"{art}:{r['version']}" for r in plan["repos"] for art in r["missing"]))[:200]
+
+
+def cmd_name(a):
+    plan = json.loads(Path(a.plan).read_text())
+    print(urllib.parse.urlencode({"name": deployment_name(plan), "publishingType": a.type}))
+
+
+def cmd_record(a):
+    plan = json.loads(Path(a.plan).read_text())
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_text(
+        json.dumps(
+            {
+                "id": a.id,
+                "type": a.type,
+                "state": a.state,
+                "fingerprint": plan["fingerprint"],
+                "missing": plan["missing"],
+                "created": datetime.now(timezone.utc).isoformat(),
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_probe(a):
+    """Prints the answer of GET /published for each component. Diagnostic: always exits 0."""
+    plan = json.loads(Path(a.plan).read_text())
+    user, password = os.environ.get("CENTRAL_USERNAME", ""), os.environ.get("CENTRAL_PASSWORD", "")
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    components = list(a.component)
+    if plan["missing"]:
+        components.append(plan["missing"][0].split(":", 1)[1])
+    for comp in components:
+        art, ver = comp.split(":")
+        query = urllib.parse.urlencode({"namespace": plan["groupId"], "name": art, "version": ver})
+        status, body = http(f"{PORTAL}/published?{query}", token=token)
+        print(f"{art}:{ver} -> HTTP {status} {body.decode('utf-8', 'replace')[:300]}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    s = p.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("plan")
+    x.add_argument("--config", required=True)
+    x.add_argument("--last")
+    x.add_argument("--ignore-pending", default="false")
+    x.add_argument("--out", required=True)
+    for n in ("checkouts", "builds"):
+        s.add_parser(n).add_argument("--plan", required=True)
+    x = s.add_parser("name")
+    x.add_argument("--plan", required=True)
+    x.add_argument("--type", required=True, choices=PUBLISHING_TYPES)
+    x = s.add_parser("assemble")
+    x.add_argument("--plan", required=True)
+    x.add_argument("--src", required=True)
+    x.add_argument("--out", required=True)
+    x = s.add_parser("record")
+    x.add_argument("--plan", required=True)
+    x.add_argument("--id", required=True)
+    x.add_argument("--type", required=True, choices=PUBLISHING_TYPES)
+    x.add_argument("--state", required=True)
+    x.add_argument("--out", required=True)
+    x = s.add_parser("probe")
+    x.add_argument("--plan", required=True)
+    x.add_argument("--component", action="append", default=[], help="artifactId:version expected to be published")
+    a = p.parse_args(argv)
+    globals()["cmd_" + a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
