@@ -34,7 +34,7 @@ jobs:
     steps:
       - name: Fail unless Main passed on this commit
         run: |
-          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow main.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow main.yml --commit "$GITHUB_SHA" --json conclusion --jq '[.[] | select(.conclusion == "success")] | length')
           if [ "$passed" -lt 1 ]; then
             echo "::error::No successful Main run for $GITHUB_SHA; wait for it to pass before releasing"
             exit 1
