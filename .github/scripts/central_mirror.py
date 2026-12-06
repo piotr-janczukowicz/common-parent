@@ -23,9 +23,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 TAG = re.compile(r"^v(\d+(?:\.\d+)*)$")
@@ -95,9 +95,22 @@ def on_central(group, artifact, version):
     fail(f"Maven Central answered HTTP {status} for {url}")
 
 
+def parse_xml(raw):
+    """Parses a POM given as UTF-8 bytes or text. A document type or entity declaration is refused: a POM has none,
+    and entity expansion is how an XML document turns hostile."""
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    try:
+        declarations = data.decode("utf-8")
+    except UnicodeDecodeError:
+        fail("a POM is not UTF-8")
+    if "<!DOCTYPE" in declarations or "<!ENTITY" in declarations:
+        fail("a POM declares a document type or an entity")
+    return ET.fromstring(data)
+
+
 def pom_at(repo, tag, path="pom.xml"):
     raw = gh(f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={tag}", accept="application/vnd.github.raw")
-    return ET.fromstring(raw)
+    return parse_xml(raw)
 
 
 def text(el, name):
@@ -178,44 +191,60 @@ def is_pending(last, fingerprint):
     return last.get("fingerprint") == fingerprint and last.get("state") != "FAILED"
 
 
+def write_step_summary(entries):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    summary = ["| Repository | Tag | Missing on Central |", "|---|---|---|"]
+    for r in entries:
+        summary.append(f"| {r['repo']} | {r['tag']} | {', '.join(r['missing']) or 'none'} |")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n".join(summary) + "\n")
+
+
+def already_pending(a, fingerprint):
+    """True, after saying so, when the last deployment holds exactly these components and is not to be ignored."""
+    if a.ignore_pending == "true" or not a.last or not Path(a.last).is_file():
+        return False
+    last = json.loads(Path(a.last).read_text())
+    if not is_pending(last, fingerprint):
+        return False
+    print(
+        f"::notice::Deployment {last.get('id')} ({last.get('created')}, {last.get('state')}) already holds "
+        "exactly these components; publish or drop it in the Portal, or run by hand with ignore_pending"
+    )
+    return True
+
+
+def set_output(name, value):
+    line = f"{name}={value}"
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    else:
+        print(line)
+
+
 def cmd_plan(a):
     cfg = json.loads(Path(a.config).read_text())
     group = cfg["groupId"]
     entries, errors = plan_repos(cfg)
     missing = sorted(f"{group}:{art}:{r['version']}" for r in entries for art in r["missing"])
     fingerprint = hashlib.sha256("\n".join(missing).encode()).hexdigest()
-    summary = ["| Repository | Tag | Missing on Central |", "|---|---|---|"]
-    for r in entries:
-        summary.append(f"| {r['repo']} | {r['tag']} | {', '.join(r['missing']) or 'none'} |")
     for line in missing:
         print(f"Missing on Central: {line}")
     if not missing and not errors:
         print("Nothing is missing on Maven Central.")
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-            f.write("\n".join(summary) + "\n")
+    write_step_summary(entries)
     if errors:
         for e in errors:
             print(f"::error::{e}")
         sys.exit(1)
-    needed = bool(missing)
-    if needed and a.ignore_pending != "true" and a.last and Path(a.last).is_file():
-        last = json.loads(Path(a.last).read_text())
-        if is_pending(last, fingerprint):
-            print(
-                f"::notice::Deployment {last.get('id')} ({last.get('created')}, {last.get('state')}) already holds "
-                "exactly these components; publish or drop it in the Portal, or run by hand with ignore_pending"
-            )
-            needed = False
+    needed = bool(missing) and not already_pending(a, fingerprint)
     Path(a.out).write_text(
         json.dumps({"groupId": group, "repos": entries, "missing": missing, "fingerprint": fingerprint}, indent=2)
     )
-    line = f"needed={'true' if needed else 'false'}"
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    else:
-        print(line)
+    set_output("needed", "true" if needed else "false")
 
 
 def cmd_checkouts(a):
@@ -239,26 +268,31 @@ def safe_name(name):
     return not name.startswith("/") and ".." not in parts and "\\" not in name
 
 
+def stage_bundle(r, src, group_path, want, stage):
+    """Extracts the wanted components of the one central bundle of repository entry r into stage."""
+    depth = len(group_path.split("/"))
+    zips = list((Path(src) / r["dir"]).glob("**/target/central-publishing/*.zip"))
+    if len(zips) != 1:
+        fail(f"{r['repo']}: expected one central bundle, found {len(zips)}")
+    with zipfile.ZipFile(zips[0]) as z:
+        files = [n for n in z.namelist() if not n.endswith("/")]
+        if any(not safe_name(n) or not n.startswith(group_path + "/") for n in files):
+            fail(f"{r['repo']}: the bundle holds files outside {group_path}")
+        staged = {n.split("/")[depth] for n in files}
+        if set(r["artifacts"]) != staged:
+            fail(f"{r['repo']}: bundle holds {sorted(staged)}, central-mirror.json lists {sorted(r['artifacts'])}")
+        for n in files:
+            if gav_of(n, depth) in want:
+                z.extract(n, stage)
+
+
 def cmd_assemble(a):
     plan = json.loads(Path(a.plan).read_text())
     group_path = plan["groupId"].replace(".", "/")
-    depth = len(group_path.split("/"))
     want = {(art, r["version"]) for r in plan["repos"] for art in r["missing"]}
     stage = Path(tempfile.mkdtemp())
     for r in plan["repos"]:
-        zips = list((Path(a.src) / r["dir"]).glob("**/target/central-publishing/*.zip"))
-        if len(zips) != 1:
-            fail(f"{r['repo']}: expected one central bundle, found {len(zips)}")
-        with zipfile.ZipFile(zips[0]) as z:
-            files = [n for n in z.namelist() if not n.endswith("/")]
-            if any(not safe_name(n) or not n.startswith(group_path + "/") for n in files):
-                fail(f"{r['repo']}: the bundle holds files outside {group_path}")
-            staged = {n.split("/")[depth] for n in files}
-            if set(r["artifacts"]) != staged:
-                fail(f"{r['repo']}: bundle holds {sorted(staged)}, central-mirror.json lists {sorted(r['artifacts'])}")
-            for n in files:
-                if gav_of(n, depth) in want:
-                    z.extract(n, stage)
+        stage_bundle(r, a.src, group_path, want, stage)
     validate(stage, group_path, want)
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(stage.rglob("*")):
@@ -267,34 +301,43 @@ def cmd_assemble(a):
     print(f"Bundle {a.out}: {len(want)} components")
 
 
+def check_files(art, ver, files):
+    """Fails unless the POM, a signature and checksums for every file, and sources and javadoc next to a main jar
+    are among the file names of a component directory."""
+    if f"{art}-{ver}.pom" not in files:
+        fail(f"{art}:{ver} has no POM")
+    for f in sorted(files):
+        if f.endswith((".asc",) + CHECKSUMS):
+            continue
+        for ext in (".asc", ".md5", ".sha1"):
+            if f + ext not in files:
+                fail(f"{art}:{ver}: {f} has no {ext}")
+    if f"{art}-{ver}.jar" in files:
+        for c in ("sources", "javadoc"):
+            if f"{art}-{ver}-{c}.jar" not in files:
+                fail(f"{art}:{ver} has no {c} jar")
+
+
+def check_component(stage, group_path, art, ver):
+    d = stage / group_path / art / ver
+    if not d.is_dir():
+        fail(f"{art}:{ver} is missing from the staged artifacts")
+    if ver.endswith("-SNAPSHOT"):
+        fail(f"{art}:{ver} is a SNAPSHOT")
+    check_files(art, ver, {f.name for f in d.iterdir()})
+    pom_file = d / f"{art}-{ver}.pom"
+    if "-SNAPSHOT" in pom_file.read_text(encoding="utf-8"):
+        fail(f"{art}:{ver}: the POM mentions a SNAPSHOT")
+    pom_version = text(parse_xml(pom_file.read_bytes()), "version")
+    if pom_version not in (ver, None):
+        fail(f"{art}:{ver}: the POM says version {pom_version}")
+
+
 def validate(stage, group_path, want):
     """Fails unless every wanted component is present, release-versioned, signed and checksummed, with sources and
     javadoc next to a main jar, and nothing else is staged."""
     for art, ver in sorted(want):
-        d = stage / group_path / art / ver
-        if not d.is_dir():
-            fail(f"{art}:{ver} is missing from the staged artifacts")
-        if ver.endswith("-SNAPSHOT"):
-            fail(f"{art}:{ver} is a SNAPSHOT")
-        files = {f.name for f in d.iterdir()}
-        if f"{art}-{ver}.pom" not in files:
-            fail(f"{art}:{ver} has no POM")
-        for f in sorted(files):
-            if f.endswith((".asc",) + CHECKSUMS):
-                continue
-            for ext in (".asc", ".md5", ".sha1"):
-                if f + ext not in files:
-                    fail(f"{art}:{ver}: {f} has no {ext}")
-        if f"{art}-{ver}.jar" in files:
-            for c in ("sources", "javadoc"):
-                if f"{art}-{ver}-{c}.jar" not in files:
-                    fail(f"{art}:{ver} has no {c} jar")
-        pom_file = d / f"{art}-{ver}.pom"
-        if "-SNAPSHOT" in pom_file.read_text(encoding="utf-8"):
-            fail(f"{art}:{ver}: the POM mentions a SNAPSHOT")
-        pom_version = text(ET.parse(pom_file).getroot(), "version")
-        if pom_version not in (ver, None):
-            fail(f"{art}:{ver}: the POM says version {pom_version}")
+        check_component(stage, group_path, art, ver)
     extra = {(p.parent.parent.name, p.parent.name) for p in stage.rglob("*.pom")} - want
     if extra:
         fail(f"unexpected components staged: {sorted(extra)}")
@@ -320,7 +363,7 @@ def cmd_record(a):
                 "state": a.state,
                 "fingerprint": plan["fingerprint"],
                 "missing": plan["missing"],
-                "created": datetime.now(timezone.utc).isoformat(),
+                "created": datetime.now(UTC).isoformat(),
             },
             indent=2,
         )
@@ -332,6 +375,7 @@ def cmd_probe(a):
     plan = json.loads(Path(a.plan).read_text())
     user, password = os.environ.get("CENTRAL_USERNAME", ""), os.environ.get("CENTRAL_PASSWORD", "")
     token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    print(f"::add-mask::{token}")  # derived from two secrets, so the runner does not know it as one
     components = list(a.component)
     if plan["missing"]:
         components.append(plan["missing"][0].split(":", 1)[1])
@@ -340,6 +384,17 @@ def cmd_probe(a):
         query = urllib.parse.urlencode({"namespace": plan["groupId"], "name": art, "version": ver})
         status, body = http(f"{PORTAL}/published?{query}", token=token)
         print(f"{art}:{ver} -> HTTP {status} {body.decode('utf-8', 'replace')[:300]}")
+
+
+COMMANDS = {
+    "plan": cmd_plan,
+    "checkouts": cmd_checkouts,
+    "builds": cmd_builds,
+    "assemble": cmd_assemble,
+    "name": cmd_name,
+    "record": cmd_record,
+    "probe": cmd_probe,
+}
 
 
 def main(argv=None):
@@ -369,7 +424,7 @@ def main(argv=None):
     x.add_argument("--plan", required=True)
     x.add_argument("--component", action="append", default=[], help="artifactId:version expected to be published")
     a = p.parse_args(argv)
-    globals()["cmd_" + a.cmd](a)
+    COMMANDS[a.cmd](a)
 
 
 if __name__ == "__main__":

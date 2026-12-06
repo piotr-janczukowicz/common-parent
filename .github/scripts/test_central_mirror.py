@@ -4,7 +4,6 @@ import os
 import tempfile
 import unittest
 import zipfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -30,7 +29,7 @@ def pom(version, parent=None, deps=(), props=None, modules=()):
     if modules:
         parts.append("<modules>" + "".join(f"<module>{m}</module>" for m in modules) + "</modules>")
     parts.append("</project>")
-    return ET.fromstring("".join(parts))
+    return cm.parse_xml("".join(parts))
 
 
 class FakeWorld:
@@ -186,18 +185,16 @@ class PlanTest(unittest.TestCase):
 class CentralTest(unittest.TestCase):
     def test_statuses(self):
         for status, expected in ((200, True), (404, False)):
-            with mock.patch.object(cm, "http", lambda *a, **k: (status, b"")):
+            with mock.patch.object(cm, "http", lambda *a, status=status, **k: (status, b"")):
                 self.assertEqual(expected, cm.on_central(GROUP, "a", "1"))
 
     def test_other_status_stops(self):
-        with mock.patch.object(cm, "http", lambda *a, **k: (503, b"")):
-            with self.assertRaises(SystemExit):
-                cm.on_central(GROUP, "a", "1")
+        with mock.patch.object(cm, "http", lambda *a, **k: (503, b"")), self.assertRaises(SystemExit):
+            cm.on_central(GROUP, "a", "1")
 
     def test_github_error_stops(self):
-        with mock.patch.object(cm, "http", lambda *a, **k: (404, b"")):
-            with self.assertRaises(SystemExit):
-                cm.gh("repos/o/x/git/matching-refs/tags/v")
+        with mock.patch.object(cm, "http", lambda *a, **k: (404, b"")), self.assertRaises(SystemExit):
+            cm.gh("repos/o/x/git/matching-refs/tags/v")
 
 
 def make_bundle(path, files):
@@ -276,6 +273,57 @@ class AssembleTest(unittest.TestCase):
     def test_path_escape_fails(self):
         with self.assertRaises(SystemExit):
             self.assemble({**component("a", "2"), **component("b", "2"), f"{GP}/../evil": "x"})
+
+    def test_pom_with_a_document_type_fails(self):
+        bad = component("a", "2", pom_text=HOSTILE_POM)
+        with self.assertRaises(SystemExit):
+            self.assemble({**bad, **component("b", "2")})
+
+
+POM_2 = '<project xmlns="http://maven.apache.org/POM/4.0.0"><version>2</version></project>'
+HOSTILE_POM = (
+    '<!DOCTYPE project [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;">]>'
+    '<project xmlns="http://maven.apache.org/POM/4.0.0"><version>2</version><x>&lol2;</x></project>'
+)
+
+
+class XmlTest(unittest.TestCase):
+    def test_text_and_bytes_are_parsed(self):
+        self.assertEqual("2", cm.text(cm.parse_xml(POM_2), "version"))
+        self.assertEqual("2", cm.text(cm.parse_xml(POM_2.encode("utf-8")), "version"))
+
+    def test_document_type_is_refused(self):
+        with self.assertRaises(SystemExit):
+            cm.parse_xml(HOSTILE_POM)
+
+    def test_entity_declaration_is_refused(self):
+        with self.assertRaises(SystemExit):
+            cm.parse_xml('<!ENTITY x "1"><project xmlns="http://maven.apache.org/POM/4.0.0"/>')
+
+    def test_other_encoding_is_refused(self):
+        with self.assertRaises(SystemExit):
+            cm.parse_xml(POM_2.encode("utf-16"))
+
+
+class ProbeTest(unittest.TestCase):
+    def test_masks_the_derived_token_before_any_call(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "plan.json").write_text(json.dumps({"groupId": GROUP, "missing": [], "repos": []}))
+        calls = []
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"CENTRAL_USERNAME": "u", "CENTRAL_PASSWORD": "p"}),
+            mock.patch.object(cm, "http", lambda url, method="GET", token=None, accept=None: calls.append(token) or (200, b"{}")),
+            mock.patch("sys.stdout", buf),
+        ):
+            cm.main(["probe", "--plan", str(tmp / "plan.json"), "--component", "a:2"])
+        self.assertEqual(["dTpw"], calls)
+        self.assertEqual("::add-mask::dTpw", buf.getvalue().splitlines()[0])
+
+
+class CommandTest(unittest.TestCase):
+    def test_every_subcommand_is_registered(self):
+        self.assertEqual({"plan", "checkouts", "builds", "assemble", "name", "record", "probe"}, set(cm.COMMANDS))
 
 
 class OutputTest(unittest.TestCase):
