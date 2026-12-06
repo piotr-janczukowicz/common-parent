@@ -1,0 +1,12 @@
+<settings>
+  <!-- Resolves everything from Maven Central only. Artifacts of the mirrored groupId come from Central or from the
+       local repository that the run installs into. There are no GitHub Packages repositories, so nothing else can
+       satisfy a dependency. No credentials: the bundle is uploaded outside Maven. -->
+  <mirrors>
+    <mirror>
+      <id>central-only</id>
+      <mirrorOf>*</mirrorOf>
+      <url>https://repo.maven.apache.org/maven2</url>
+    </mirror>
+  </mirrors>
+</settings>

@@ -1,0 +1,11 @@
+{
+  "groupId": "io.github.piotr-janczukowicz",
+  "repos": [
+    { "repo": "piotr-janczukowicz/common-parent", "artifacts": ["common-parent", "common-build-config"], "syncBuildConfig": true },
+    { "repo": "piotr-janczukowicz/common-core", "artifacts": ["common-core"] },
+    { "repo": "piotr-janczukowicz/github-client", "artifacts": ["github-client"] },
+    { "repo": "piotr-janczukowicz/github-rest-client", "artifacts": ["github-rest-client"] },
+    { "repo": "piotr-janczukowicz/github-graphql-client", "artifacts": ["github-graphql-client"] },
+    { "repo": "piotr-janczukowicz/github-webhook", "artifacts": ["github-webhook"] }
+  ]
+}

@@ -19,3 +19,9 @@ jobs:
       security-events: write
     uses: ./.github/workflows/reusable-pull-request.yml
     secrets: inherit
+  python-checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-python-checks.yml
+    with:
+      command: cd .github/scripts && python -m unittest discover -p "test_*.py"
