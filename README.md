@@ -88,7 +88,7 @@ folder, so a module with only a POM, like this one, skips them.
 |---|---|---|
 | `java-sources` | automatic, when `src/main/java` exists | Checkstyle, PMD and the JaCoCo gate |
 | `release` | the release workflows | Skips the tests and the checks: the code on `main` has already passed them |
-| `central` | the publish workflow | Attaches sources and Javadoc, signs the artifacts with GPG and uploads them to Maven Central |
+| `central` | the publish workflow | Attaches sources and Javadoc, signs the artifacts with GPG and uploads them to Maven Central. A project with `src/javadoc-placeholder/README.md` publishes that directory as its Javadoc jar instead |
 | `pmd-test` | `-Ppmd-test`, opt in | Runs all PMD rules on the test sources and fails on a violation |
 
 ## Reusable workflows

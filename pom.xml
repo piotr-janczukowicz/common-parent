@@ -109,6 +109,8 @@
         <maven-failsafe-plugin.version>3.6.1</maven-failsafe-plugin.version>
         <maven-install-plugin.version>3.2.0</maven-install-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
+        <!-- Set to true by the javadoc-placeholder profile. -->
+        <javadoc.placeholder>false</javadoc.placeholder>
         <maven-pmd-plugin.version>3.28.0</maven-pmd-plugin.version>
         <maven-resources-plugin.version>3.5.0</maven-resources-plugin.version>
         <maven-site-plugin.version>3.22.0</maven-site-plugin.version>
@@ -725,6 +727,28 @@
                                 <goals>
                                     <goal>jar</goal>
                                 </goals>
+                                <configuration>
+                                    <skip>${javadoc.placeholder}</skip>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-jar-plugin</artifactId>
+                        <version>${maven-jar-plugin.version}</version>
+                        <executions>
+                            <!-- Attaches src/javadoc-placeholder as the javadoc jar; does nothing without that directory. -->
+                            <execution>
+                                <id>javadoc-placeholder</id>
+                                <goals>
+                                    <goal>jar</goal>
+                                </goals>
+                                <configuration>
+                                    <classifier>javadoc</classifier>
+                                    <classesDirectory>${project.basedir}/src/javadoc-placeholder</classesDirectory>
+                                    <skipIfEmpty>true</skipIfEmpty>
+                                </configuration>
                             </execution>
                         </executions>
                     </plugin>
@@ -760,6 +784,18 @@
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+        <profile>
+            <!-- For libraries whose generated API pages are too large to publish: Maven Central gets the placeholder. -->
+            <id>javadoc-placeholder</id>
+            <activation>
+                <file>
+                    <exists>src/javadoc-placeholder/README.md</exists>
+                </file>
+            </activation>
+            <properties>
+                <javadoc.placeholder>true</javadoc.placeholder>
+            </properties>
         </profile>
         <profile>
             <id>java-sources</id>
