@@ -334,10 +334,10 @@ class OutputTest(unittest.TestCase):
         (tmp / "plan.json").write_text(json.dumps(plan))
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
-            cm.main(["name", "--plan", str(tmp / "plan.json"), "--type", "USER_MANAGED"])
+            cm.main(["name", "--type", "USER_MANAGED"])
             cm.main(["builds", "--plan", str(tmp / "plan.json")])
             cm.main(["checkouts", "--plan", str(tmp / "plan.json")])
-        self.assertEqual(["name=mirror+a%3A2&publishingType=USER_MANAGED", "a 2 true", "o/a v2 a"], buf.getvalue().split("\n")[:3])
+        self.assertEqual(["name=Deployment&publishingType=USER_MANAGED", "a 2 true", "o/a v2 a"], buf.getvalue().split("\n")[:3])
         cm.main(["record", "--plan", str(tmp / "plan.json"), "--id", "d", "--type", "AUTOMATIC", "--state", "VALIDATED",
                  "--out", str(tmp / "r/deployment.json")])
         rec = json.loads((tmp / "r/deployment.json").read_text())

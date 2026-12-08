@@ -13,7 +13,7 @@ on:
         type: boolean
         default: true
       publishing_type:
-        description: "variable uses the repository variable CENTRAL_PUBLISHING_TYPE (USER_MANAGED when unset)"
+        description: "Who publishes after Central validates the upload. USER_MANAGED: you click Publish or Drop in the Central Portal. AUTOMATIC: published at once, cannot be undone. variable: repository variable CENTRAL_PUBLISHING_TYPE (USER_MANAGED when unset). Ignored on a dry run."
         type: choice
         options: [variable, USER_MANAGED, AUTOMATIC]
         default: variable
@@ -182,8 +182,8 @@ jobs:
         run: |
           token=$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)
           echo "::add-mask::$token"
-          # The helper prints the URL-encoded query: name=<deployment name>&publishingType=<type>
-          query=$(python3 .github/scripts/central_mirror.py name --plan "$RUNNER_TEMP/plan.json" --type "$PUBLISHING_TYPE")
+          # The helper prints the URL-encoded query: name=Deployment&publishingType=<type>
+          query=$(python3 .github/scripts/central_mirror.py name --type "$PUBLISHING_TYPE")
           id=$(curl -sS --fail-with-body \
                  -H "Authorization: Bearer $token" \
                  -F "bundle=@$RUNNER_TEMP/central-bundle.zip;type=application/octet-stream" \

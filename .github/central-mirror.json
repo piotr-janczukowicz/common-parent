@@ -6,6 +6,12 @@
     { "repo": "piotr-janczukowicz/github-client", "artifacts": ["github-client"] },
     { "repo": "piotr-janczukowicz/github-rest-client", "artifacts": ["github-rest-client"] },
     { "repo": "piotr-janczukowicz/github-graphql-client", "artifacts": ["github-graphql-client"] },
-    { "repo": "piotr-janczukowicz/github-webhook", "artifacts": ["github-webhook"] }
+    { "repo": "piotr-janczukowicz/github-webhook", "artifacts": ["github-webhook"] },
+    { "repo": "piotr-janczukowicz/github-sdk", "artifacts": ["github-sdk"] },
+    { "repo": "piotr-janczukowicz/gitlab-client", "artifacts": ["gitlab-client"] },
+    { "repo": "piotr-janczukowicz/gitlab-rest-client", "artifacts": ["gitlab-rest-client"] },
+    { "repo": "piotr-janczukowicz/gitlab-graphql-client", "artifacts": ["gitlab-graphql-client"] },
+    { "repo": "piotr-janczukowicz/gitlab-webhook", "artifacts": ["gitlab-webhook"] },
+    { "repo": "piotr-janczukowicz/gitlab-sdk", "artifacts": ["gitlab-sdk"] }
   ]
 }

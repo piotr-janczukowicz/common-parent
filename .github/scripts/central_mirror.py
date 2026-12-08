@@ -343,13 +343,8 @@ def validate(stage, group_path, want):
         fail(f"unexpected components staged: {sorted(extra)}")
 
 
-def deployment_name(plan):
-    return ("mirror " + ", ".join(f"{art}:{r['version']}" for r in plan["repos"] for art in r["missing"]))[:200]
-
-
 def cmd_name(a):
-    plan = json.loads(Path(a.plan).read_text())
-    print(urllib.parse.urlencode({"name": deployment_name(plan), "publishingType": a.type}))
+    print(urllib.parse.urlencode({"name": "Deployment", "publishingType": a.type}))
 
 
 def cmd_record(a):
@@ -408,7 +403,6 @@ def main(argv=None):
     for n in ("checkouts", "builds"):
         s.add_parser(n).add_argument("--plan", required=True)
     x = s.add_parser("name")
-    x.add_argument("--plan", required=True)
     x.add_argument("--type", required=True, choices=PUBLISHING_TYPES)
     x = s.add_parser("assemble")
     x.add_argument("--plan", required=True)
