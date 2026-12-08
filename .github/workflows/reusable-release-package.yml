@@ -10,9 +10,25 @@ name: Release package
 # If the deploy fails after it uploaded some files, GitHub Packages may refuse the same version again: delete that
 # package version, then run the workflow again.
 #
+# In a private repository, old package versions are deleted after the release, keeping the newest `keep-versions` of each
+# package; tags and GitHub releases stay. A project that still depends on a deleted version no longer builds. A repository
+# that publishes more than the package named after it lists them all in `packages`:
+#   with: { packages: '["io.github.<owner>.<artifactId>", "io.github.<owner>.<module>"]' }
+#
 # The caller grants at least the permissions of the job below, passes `secrets: inherit` and sets a `concurrency` group.
 on:
   workflow_call:
+    inputs:
+      keep-versions:
+        description: Package versions a private repository keeps after a release; 0 deletes none
+        required: false
+        type: number
+        default: 3
+      packages:
+        description: JSON array of the Maven package names to clean up; empty means the one named after the repository
+        required: false
+        type: string
+        default: ""
     secrets:
       PACKAGES_TOKEN:
         required: true
@@ -94,3 +110,23 @@ jobs:
           RELEASE: ${{ steps.version.outputs.release }}
     outputs:
       release: ${{ steps.version.outputs.release }}
+
+  cleanup:
+    needs: release
+    if: github.event.repository.private && inputs.keep-versions > 0
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A failed cleanup does not fail the release, which is already published.
+    continue-on-error: true
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(inputs.packages || format('["io.github.{0}.{1}"]', github.repository_owner, github.event.repository.name)) }}
+    steps:
+      - uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0
+        with:
+          package-name: ${{ matrix.package }}
+          package-type: maven
+          min-versions-to-keep: ${{ inputs.keep-versions }}

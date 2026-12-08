@@ -110,7 +110,7 @@ jobs:
 
 | Workflow | What it does |
 |---|---|
-| `reusable-release-package.yml` | Works out the next version, deploys it to GitHub Packages, tags it and creates the GitHub release. It waits for a green Main run of the same commit |
+| `reusable-release-package.yml` | Works out the next version, deploys it to GitHub Packages, tags it and creates the GitHub release. It waits for a green Main run of the same commit. In a private repository it then deletes old package versions, keeping the newest 3 (`keep-versions`; `packages` lists the packages when there are several) |
 | `reusable-next-snapshot.yml` | Opens the pull request that moves the POMs to the next `-SNAPSHOT` after a release |
 | `reusable-python-checks.yml` | Runs a repository's Python checks (`bash scripts/ci_checks.sh` by default) on Python 3.14 |
 
