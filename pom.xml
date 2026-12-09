@@ -700,7 +700,7 @@
             </build>
         </profile>
         <profile>
-            <!-- Signs the artifacts and publishes them to Maven Central; activated by the release workflow. -->
+            <!-- Signs the artifacts and publishes them to Maven Central; activated by the mirror workflow. -->
             <id>central</id>
             <build>
                 <plugins>
