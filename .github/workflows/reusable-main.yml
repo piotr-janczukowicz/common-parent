@@ -1,8 +1,9 @@
 name: Main checks
 
-# Verifies the default branch after a merge. The Release workflows wait for a green run of this workflow's caller (it
-# must be named main.yml) on the same commit, so it never skips anything. Other repositories call it from their Main workflow:
-#   on: { push: { branches: [main] } }
+# Verifies the default branch on a schedule, on the 1st and 15th of each month, and when started by hand; pull requests
+# are verified before they merge. It also keeps the Maven cache that pull requests start from. Other repositories call
+# it from their Main workflow:
+#   on: { schedule: [{ cron: "0 4 1,15 * *" }], workflow_dispatch: {} }
 #   concurrency: { group: main, cancel-in-progress: true }
 #   jobs:
 #     verify:
@@ -54,7 +55,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: maven
+      - name: Name the Maven cache of this month
+        id: maven-cache
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore the Maven cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ steps.maven-cache.outputs.month }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ steps.maven-cache.outputs.month }}-
       - name: Initialize CodeQL
         id: codeql
         if: env.CODEQL == 'true' && hashFiles('**/*.java') != ''
@@ -74,3 +83,6 @@ jobs:
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           coverage-reports: ${{ inputs.coverage-report }}
+      - name: Drop our own artifacts from the Maven cache
+        # They come from GitHub Packages and change with every release.
+        run: rm -rf ~/.m2/repository/io/github/piotr-janczukowicz

@@ -62,7 +62,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: maven
+      - name: Name the Maven cache of this month
+        id: maven-cache
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore the Maven cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ steps.maven-cache.outputs.month }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ steps.maven-cache.outputs.month }}-
       - name: Initialize CodeQL
         id: codeql
         if: env.CODEQL == 'true' && hashFiles('**/*.java') != ''
@@ -90,3 +98,6 @@ jobs:
             **/target/failsafe-reports/
           retention-days: 7
           if-no-files-found: ignore
+      - name: Drop our own artifacts from the Maven cache
+        # They come from GitHub Packages and change with every release.
+        run: rm -rf ~/.m2/repository/io/github/piotr-janczukowicz
