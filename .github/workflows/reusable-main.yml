@@ -58,14 +58,14 @@ jobs:
       - name: Initialize CodeQL
         id: codeql
         if: env.CODEQL == 'true' && hashFiles('**/*.java') != ''
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: java-kotlin
           build-mode: manual
       - run: mvn -B -ntp -s .github/maven-settings.xml clean verify $MAVEN_EXTRA_ARGS
       - name: CodeQL analysis
         if: steps.codeql.outcome == 'success'
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:java-kotlin
       - name: Upload coverage to Codacy
