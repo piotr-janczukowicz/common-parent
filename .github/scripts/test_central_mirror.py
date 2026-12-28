@@ -242,6 +242,13 @@ class AssembleTest(unittest.TestCase):
             self.assertTrue(all(f"{GP}/a/2/" in n for n in z.namelist()))
             self.assertIn(f"{GP}/a/2/a-2.jar.asc", z.namelist())
 
+    def test_leaves_out_the_optional_checksums(self):
+        files = {**component("a", "2"), **component("b", "2")}
+        required = {n for n in files if f"{GP}/a/2/" in n}
+        optional = {n + ext: "x" for n in files if not n.endswith((".asc", ".md5", ".sha1")) for ext in (".sha256", ".sha512")}
+        with zipfile.ZipFile(self.assemble({**files, **optional})) as z:
+            self.assertEqual(required, set(z.namelist()))
+
     def test_unlisted_module_fails(self):
         with self.assertRaises(SystemExit):
             self.assemble({**component("a", "2"), **component("b", "2"), **component("c", "2")})

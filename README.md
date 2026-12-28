@@ -132,6 +132,8 @@ versions or touches GitHub Packages.
 - **Bundle:** each repository is built with `mvn deploy -Pcentral -Prelease -DskipUpload=true`, which makes the Central
   plugin write its bundle without uploading it. The helper `.github/scripts/central_mirror.py` merges the bundles, keeps
   the missing components, and checks signatures, checksums, sources and javadoc jars, and release versions.
+  It leaves out the SHA-256 and SHA-512 files: Central requires only MD5 and SHA-1, and its monthly limit counts every
+  file.
   If the plugin cannot build bundles without uploading, split the `central` profile into a signing part (sources, javadoc,
   gpg) and the publishing part, deploy the signing part to a file repository and zip that instead.
 - **Pending deployments:** after an upload the run keeps a `central-deployment` record artifact (90 days). A later run that

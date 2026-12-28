@@ -34,7 +34,8 @@ NS = {"m": POM_NS}
 REPO1 = "https://repo1.maven.org/maven2"
 PORTAL = "https://central.sonatype.com/api/v1/publisher"
 PUBLISHING_TYPES = ("USER_MANAGED", "AUTOMATIC")
-CHECKSUMS = (".md5", ".sha1", ".sha256", ".sha512")
+OPTIONAL_CHECKSUMS = (".sha256", ".sha512")  # Central requires only .md5 and .sha1, and its monthly limit counts every file
+CHECKSUMS = (".md5", ".sha1", *OPTIONAL_CHECKSUMS)
 
 
 def fail(msg):
@@ -269,7 +270,8 @@ def safe_name(name):
 
 
 def stage_bundle(r, src, group_path, want, stage):
-    """Extracts the wanted components of the one central bundle of repository entry r into stage."""
+    """Extracts the wanted components of the one central bundle of repository entry r into stage, without the optional
+    checksums."""
     depth = len(group_path.split("/"))
     zips = list((Path(src) / r["dir"]).glob("**/target/central-publishing/*.zip"))
     if len(zips) != 1:
@@ -282,7 +284,7 @@ def stage_bundle(r, src, group_path, want, stage):
         if set(r["artifacts"]) != staged:
             fail(f"{r['repo']}: bundle holds {sorted(staged)}, central-mirror.json lists {sorted(r['artifacts'])}")
         for n in files:
-            if gav_of(n, depth) in want:
+            if gav_of(n, depth) in want and not n.endswith(OPTIONAL_CHECKSUMS):
                 z.extract(n, stage)
 
 
@@ -294,11 +296,11 @@ def cmd_assemble(a):
     for r in plan["repos"]:
         stage_bundle(r, a.src, group_path, want, stage)
     validate(stage, group_path, want)
+    files = sorted(f for f in stage.rglob("*") if f.is_file())
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(stage.rglob("*")):
-            if f.is_file():
-                z.write(f, f.relative_to(stage).as_posix())
-    print(f"Bundle {a.out}: {len(want)} components")
+        for f in files:
+            z.write(f, f.relative_to(stage).as_posix())
+    print(f"Bundle {a.out}: {len(want)} components, {len(files)} files")
 
 
 def check_files(art, ver, files):
