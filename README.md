@@ -87,7 +87,7 @@ folder, so a module with only a POM, like this one, skips them.
 | Profile | When | What it does |
 |---|---|---|
 | `java-sources` | automatic, when `src/main/java` exists | Checkstyle, PMD and the JaCoCo gate |
-| `release` | the release workflows | Skips the tests and the checks: the code on `main` has already passed them |
+| `release` | the release workflows | Skips the tests and the checks: the code on `main` has already passed them in its pull request |
 | `central` | the mirror workflow | Attaches sources and Javadoc and signs the artifacts for Maven Central. A project with `src/javadoc-placeholder/README.md` publishes that directory as its Javadoc jar instead |
 | `pmd-test` | `-Ppmd-test`, opt in | Runs all PMD rules on the test sources and fails on a violation |
 
@@ -100,7 +100,6 @@ pins the commit of a `vN` tag:
 jobs:
   release:
     permissions:
-      actions: read
       contents: write
       packages: write
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -110,7 +109,7 @@ jobs:
 
 | Workflow | What it does |
 |---|---|
-| `reusable-release-package.yml` | Works out the next version, deploys it to GitHub Packages, tags it and creates the GitHub release. It waits for a green Main run of the same commit. In a private repository it then deletes old package versions, keeping the newest 3 (`keep-versions`; `packages` lists the packages when there are several) |
+| `reusable-release-package.yml` | Works out the next version, deploys it to GitHub Packages, tags it and creates the GitHub release. In a private repository it then deletes old package versions, keeping the newest 3 (`keep-versions`; `packages` lists the packages when there are several) |
 | `reusable-next-snapshot.yml` | Opens the pull request that moves the POMs to the next `-SNAPSHOT` after a release |
 | `reusable-python-checks.yml` | Runs a repository's Python checks (`bash scripts/ci_checks.sh` by default) on Python 3.14 |
 
