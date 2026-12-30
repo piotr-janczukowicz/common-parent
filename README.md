@@ -38,6 +38,7 @@ Versions are whole numbers (`15`); a library that has its own release line keeps
 | **Default dependencies** | `jspecify` (compile) and JUnit Jupiter, AssertJ, Mockito and Mockito's JUnit extension (test) in every module |
 | **Plugin versions** | Pinned for every plugin the build uses, and kept up to date by Dependabot |
 | **Checks** | Spotless, tidy, the enforcer, Checkstyle, PMD and JaCoCo, described below |
+| **License files** | `LICENSE` and, when there is one, `THIRD-PARTY-NOTICES.md` of the repository root go into `META-INF` of every module's jar. Run Maven from the repository root |
 | **Profiles** | `java-sources`, `release`, `central` and the opt-in `pmd-test` |
 
 ## Quality checks
@@ -126,12 +127,16 @@ versions or touches GitHub Packages.
 
 - **List:** `repos` is ordered like the dependency graph (a repository after the ones it depends on); `artifacts` names every
   artifactId a repository publishes. To add a repository, append an entry; a repository without a tag is skipped.
+  An entry with a `version` mirrors that version instead of the newest one. List the repository once more with it when
+  another repository still depends on an older version.
 - **Dependencies:** a tag may use a version of the group only if Central has it or an earlier repository of the list builds
   it. The plan job reads the tag POMs and fails before any build otherwise. The build resolves from Maven Central only
   (`.github/central-mirror-settings.xml`), so nothing else can satisfy a dependency.
 - **Bundle:** each repository is built with `mvn deploy -Pcentral -Prelease -DskipUpload=true`, which makes the Central
   plugin write its bundle without uploading it. The helper `.github/scripts/central_mirror.py` merges the bundles, keeps
   the missing components, and checks signatures, checksums, sources and javadoc jars, and release versions.
+  It leaves out the SHA-256 and SHA-512 files: Central requires only MD5 and SHA-1, and its monthly limit counts every
+  file.
   If the plugin cannot build bundles without uploading, split the `central` profile into a signing part (sources, javadoc,
   gpg) and the publishing part, deploy the signing part to a file repository and zip that instead.
 - **Pending deployments:** after an upload the run keeps a `central-deployment` record artifact (90 days). A later run that

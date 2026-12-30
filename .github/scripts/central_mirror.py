@@ -1,7 +1,7 @@
 """Plans, checks and assembles one Maven Central deployment for the repositories in central-mirror.json.
 
 Subcommands:
-  plan       newest tag per repository, Central presence per artifact, dependency pre-check; writes plan.json and
+  plan       newest tag, or the version an entry names, per repository, Central presence per artifact, dependency pre-check; writes plan.json and
              sets the step output needed=true|false
   checkouts  prints "<owner/repo> <tag> <dir>" per repository to build
   builds     prints "<dir> <version> <syncBuildConfig>" per repository to build, in order
@@ -34,7 +34,8 @@ NS = {"m": POM_NS}
 REPO1 = "https://repo1.maven.org/maven2"
 PORTAL = "https://central.sonatype.com/api/v1/publisher"
 PUBLISHING_TYPES = ("USER_MANAGED", "AUTOMATIC")
-CHECKSUMS = (".md5", ".sha1", ".sha256", ".sha512")
+OPTIONAL_CHECKSUMS = (".sha256", ".sha512")  # Central requires only .md5 and .sha1, and its monthly limit counts every file
+CHECKSUMS = (".md5", ".sha1", *OPTIONAL_CHECKSUMS)
 
 
 def fail(msg):
@@ -82,6 +83,12 @@ def newest_tag(repo):
         page += 1
     versions = [(tuple(int(p) for p in m.group(1).split(".")), t, m.group(1)) for t in tags if (m := TAG.match(t))]
     return max(versions)[1:] if versions else (None, None)
+
+
+def tag_of(entry):
+    """Returns (tag, version) an entry stands for: the version it names, else the newest tag of its repository."""
+    version = entry.get("version")
+    return (f"v{version}", version) if version else newest_tag(entry["repo"])
 
 
 def on_central(group, artifact, version):
@@ -145,12 +152,13 @@ def own_dependencies(pom, group, load_module, base="", inherited=None):
 
 
 def plan_repos(cfg):
-    """Returns (entries, errors): one entry per repository that has a tag, in list order."""
+    """Returns (entries, errors): one entry per listed repository that has a tag, in list order. A repository can be
+    listed more than once, for several versions."""
     group, entries, errors, built = cfg["groupId"], [], [], {}
     repos = cfg["repos"]
     for index, entry in enumerate(repos):
         repo = entry["repo"]
-        tag, version = newest_tag(repo)
+        tag, version = tag_of(entry)
         if tag is None:
             print(f"::notice::{repo} has no v<version> tag yet; skipped")
             continue
@@ -160,7 +168,7 @@ def plan_repos(cfg):
         if pom_version not in (version, f"{version}-SNAPSHOT"):
             errors.append(f"{repo} {tag}: pom version {pom_version} does not match the tag")
         for art, ver, where in own_dependencies(root, group, lambda p, r=repo, t=tag: pom_at(r, t, p)):
-            if art in entry["artifacts"] or built.get(art) == ver:
+            if art in entry["artifacts"] or ver in built.get(art, ()):
                 continue
             if "${" in (ver or ""):
                 errors.append(f"{repo} {tag}: cannot resolve the version of {art} ({where}: {ver})")
@@ -171,7 +179,7 @@ def plan_repos(cfg):
                     "nor built earlier in this run" + (" (it is listed later: fix the order)" if later else "")
                 )
         for art in entry["artifacts"]:
-            built[art] = version
+            built.setdefault(art, set()).add(version)
         entries.append(
             {
                 "repo": repo,
@@ -180,7 +188,7 @@ def plan_repos(cfg):
                 "artifacts": entry["artifacts"],
                 "missing": missing,
                 "syncBuildConfig": entry.get("syncBuildConfig", False),
-                "dir": repo.split("/")[1],
+                "dir": f"{repo.split('/')[1]}-{version}",
             }
         )
     return entries, errors
@@ -269,7 +277,8 @@ def safe_name(name):
 
 
 def stage_bundle(r, src, group_path, want, stage):
-    """Extracts the wanted components of the one central bundle of repository entry r into stage."""
+    """Extracts the wanted components of the one central bundle of repository entry r into stage, without the optional
+    checksums."""
     depth = len(group_path.split("/"))
     zips = list((Path(src) / r["dir"]).glob("**/target/central-publishing/*.zip"))
     if len(zips) != 1:
@@ -282,7 +291,7 @@ def stage_bundle(r, src, group_path, want, stage):
         if set(r["artifacts"]) != staged:
             fail(f"{r['repo']}: bundle holds {sorted(staged)}, central-mirror.json lists {sorted(r['artifacts'])}")
         for n in files:
-            if gav_of(n, depth) in want:
+            if gav_of(n, depth) in want and not n.endswith(OPTIONAL_CHECKSUMS):
                 z.extract(n, stage)
 
 
@@ -294,11 +303,11 @@ def cmd_assemble(a):
     for r in plan["repos"]:
         stage_bundle(r, a.src, group_path, want, stage)
     validate(stage, group_path, want)
+    files = sorted(f for f in stage.rglob("*") if f.is_file())
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(stage.rglob("*")):
-            if f.is_file():
-                z.write(f, f.relative_to(stage).as_posix())
-    print(f"Bundle {a.out}: {len(want)} components")
+        for f in files:
+            z.write(f, f.relative_to(stage).as_posix())
+    print(f"Bundle {a.out}: {len(want)} components, {len(files)} files")
 
 
 def check_files(art, ver, files):

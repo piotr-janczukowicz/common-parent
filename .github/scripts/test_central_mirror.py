@@ -33,7 +33,7 @@ def pom(version, parent=None, deps=(), props=None, modules=()):
 
 
 class FakeWorld:
-    """Tags per repo, poms per (repo, path) and the set of (artifact, version) on Central."""
+    """Tags per repo, poms per (repo, path), or (repo, path, tag) for one tag, and the (artifact, version)s on Central."""
 
     def __init__(self, tags, poms, central):
         self.tags, self.poms, self.central = tags, poms, set(central)
@@ -41,7 +41,8 @@ class FakeWorld:
     def patches(self):
         return [
             mock.patch.object(cm, "newest_tag", lambda repo: self.tags[repo]),
-            mock.patch.object(cm, "pom_at", lambda repo, tag, path="pom.xml": self.poms[(repo, path)]),
+            mock.patch.object(cm, "pom_at", lambda repo, tag, path="pom.xml":
+                              self.poms.get((repo, path, tag), self.poms[(repo, path)])),
             mock.patch.object(cm, "on_central", lambda g, a, v: (a, v) in self.central),
         ]
 
@@ -124,6 +125,16 @@ class PlanTest(unittest.TestCase):
         code, needed, _ = run_plan(base_world(core_dep="1"), CFG)
         self.assertEqual(1, code)
         self.assertIsNone(needed)
+
+    def test_an_entry_can_name_an_older_version(self):
+        world = base_world(core_dep="1")
+        world.poms[("o/parent", "pom.xml", "v1")] = pom("1-SNAPSHOT")
+        cfg = {"groupId": GROUP, "repos": [{**CFG["repos"][0], "version": "1"}, *CFG["repos"]]}
+        code, needed, plan = run_plan(world, cfg)
+        self.assertEqual((0, "true"), (code, needed))
+        self.assertEqual([f"{GROUP}:core:3", f"{GROUP}:parent:1", f"{GROUP}:parent:2"], plan["missing"])
+        self.assertEqual("v1", plan["repos"][0]["tag"])
+        self.assertEqual(3, len({r["dir"] for r in plan["repos"]}))
 
     def test_dependency_on_central_is_fine(self):
         code, _, _ = run_plan(base_world(core_dep="1", central={("parent", "1")}), CFG)
@@ -241,6 +252,13 @@ class AssembleTest(unittest.TestCase):
         with zipfile.ZipFile(out) as z:
             self.assertTrue(all(f"{GP}/a/2/" in n for n in z.namelist()))
             self.assertIn(f"{GP}/a/2/a-2.jar.asc", z.namelist())
+
+    def test_leaves_out_the_optional_checksums(self):
+        files = {**component("a", "2"), **component("b", "2")}
+        required = {n for n in files if f"{GP}/a/2/" in n}
+        optional = {n + ext: "x" for n in files if not n.endswith((".asc", ".md5", ".sha1")) for ext in (".sha256", ".sha512")}
+        with zipfile.ZipFile(self.assemble({**files, **optional})) as z:
+            self.assertEqual(required, set(z.namelist()))
 
     def test_unlisted_module_fails(self):
         with self.assertRaises(SystemExit):
