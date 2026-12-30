@@ -38,6 +38,7 @@ Versions are whole numbers (`15`); a library that has its own release line keeps
 | **Default dependencies** | `jspecify` (compile) and JUnit Jupiter, AssertJ, Mockito and Mockito's JUnit extension (test) in every module |
 | **Plugin versions** | Pinned for every plugin the build uses, and kept up to date by Dependabot |
 | **Checks** | Spotless, tidy, the enforcer, Checkstyle, PMD and JaCoCo, described below |
+| **License files** | `LICENSE` and, when there is one, `THIRD-PARTY-NOTICES.md` of the repository root go into `META-INF` of every module's jar. Run Maven from the repository root |
 | **Profiles** | `java-sources`, `release`, `central` and the opt-in `pmd-test` |
 
 ## Quality checks
