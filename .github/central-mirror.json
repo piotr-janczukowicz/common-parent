@@ -12,6 +12,10 @@
     { "repo": "piotr-janczukowicz/gitlab-rest-client", "artifacts": ["gitlab-rest-client"] },
     { "repo": "piotr-janczukowicz/gitlab-graphql-client", "artifacts": ["gitlab-graphql-client"] },
     { "repo": "piotr-janczukowicz/gitlab-webhook", "artifacts": ["gitlab-webhook"] },
-    { "repo": "piotr-janczukowicz/gitlab-sdk", "artifacts": ["gitlab-sdk"] }
+    { "repo": "piotr-janczukowicz/gitlab-sdk", "artifacts": ["gitlab-sdk"] },
+    { "repo": "piotr-janczukowicz/bitbucket-client", "artifacts": ["bitbucket-client"] },
+    { "repo": "piotr-janczukowicz/bitbucket-cloud-rest-client", "artifacts": ["bitbucket-cloud-rest-client"] },
+    { "repo": "piotr-janczukowicz/bitbucket-cloud-webhook", "artifacts": ["bitbucket-cloud-webhook"] },
+    { "repo": "piotr-janczukowicz/bitbucket-cloud-sdk", "artifacts": ["bitbucket-cloud-sdk"] }
   ]
 }
