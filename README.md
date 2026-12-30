@@ -127,6 +127,8 @@ versions or touches GitHub Packages.
 
 - **List:** `repos` is ordered like the dependency graph (a repository after the ones it depends on); `artifacts` names every
   artifactId a repository publishes. To add a repository, append an entry; a repository without a tag is skipped.
+  An entry with a `version` mirrors that version instead of the newest one. List the repository once more with it when
+  another repository still depends on an older version.
 - **Dependencies:** a tag may use a version of the group only if Central has it or an earlier repository of the list builds
   it. The plan job reads the tag POMs and fails before any build otherwise. The build resolves from Maven Central only
   (`.github/central-mirror-settings.xml`), so nothing else can satisfy a dependency.

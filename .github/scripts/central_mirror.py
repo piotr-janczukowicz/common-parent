@@ -1,7 +1,7 @@
 """Plans, checks and assembles one Maven Central deployment for the repositories in central-mirror.json.
 
 Subcommands:
-  plan       newest tag per repository, Central presence per artifact, dependency pre-check; writes plan.json and
+  plan       newest tag, or the version an entry names, per repository, Central presence per artifact, dependency pre-check; writes plan.json and
              sets the step output needed=true|false
   checkouts  prints "<owner/repo> <tag> <dir>" per repository to build
   builds     prints "<dir> <version> <syncBuildConfig>" per repository to build, in order
@@ -85,6 +85,12 @@ def newest_tag(repo):
     return max(versions)[1:] if versions else (None, None)
 
 
+def tag_of(entry):
+    """Returns (tag, version) an entry stands for: the version it names, else the newest tag of its repository."""
+    version = entry.get("version")
+    return (f"v{version}", version) if version else newest_tag(entry["repo"])
+
+
 def on_central(group, artifact, version):
     """True if repo1 serves the POM; False on 404; any other status stops the run."""
     url = f"{REPO1}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom"
@@ -146,12 +152,13 @@ def own_dependencies(pom, group, load_module, base="", inherited=None):
 
 
 def plan_repos(cfg):
-    """Returns (entries, errors): one entry per repository that has a tag, in list order."""
+    """Returns (entries, errors): one entry per listed repository that has a tag, in list order. A repository can be
+    listed more than once, for several versions."""
     group, entries, errors, built = cfg["groupId"], [], [], {}
     repos = cfg["repos"]
     for index, entry in enumerate(repos):
         repo = entry["repo"]
-        tag, version = newest_tag(repo)
+        tag, version = tag_of(entry)
         if tag is None:
             print(f"::notice::{repo} has no v<version> tag yet; skipped")
             continue
@@ -161,7 +168,7 @@ def plan_repos(cfg):
         if pom_version not in (version, f"{version}-SNAPSHOT"):
             errors.append(f"{repo} {tag}: pom version {pom_version} does not match the tag")
         for art, ver, where in own_dependencies(root, group, lambda p, r=repo, t=tag: pom_at(r, t, p)):
-            if art in entry["artifacts"] or built.get(art) == ver:
+            if art in entry["artifacts"] or ver in built.get(art, ()):
                 continue
             if "${" in (ver or ""):
                 errors.append(f"{repo} {tag}: cannot resolve the version of {art} ({where}: {ver})")
@@ -172,7 +179,7 @@ def plan_repos(cfg):
                     "nor built earlier in this run" + (" (it is listed later: fix the order)" if later else "")
                 )
         for art in entry["artifacts"]:
-            built[art] = version
+            built.setdefault(art, set()).add(version)
         entries.append(
             {
                 "repo": repo,
@@ -181,7 +188,7 @@ def plan_repos(cfg):
                 "artifacts": entry["artifacts"],
                 "missing": missing,
                 "syncBuildConfig": entry.get("syncBuildConfig", False),
-                "dir": repo.split("/")[1],
+                "dir": f"{repo.split('/')[1]}-{version}",
             }
         )
     return entries, errors
